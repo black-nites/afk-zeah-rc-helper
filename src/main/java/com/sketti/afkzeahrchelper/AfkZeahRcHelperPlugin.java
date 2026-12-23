@@ -1,0 +1,366 @@
+package com.sketti.afkzeahrchelper;
+
+import com.google.inject.Provides;
+import java.util.HashMap;
+import java.util.Map;
+import javax.inject.Inject;
+import net.runelite.api.Client;
+import net.runelite.api.GameObject;
+import net.runelite.api.GameState;
+import net.runelite.api.ObjectComposition;
+import net.runelite.api.Skill;
+import net.runelite.api.Tile;
+import net.runelite.api.WorldView;
+import net.runelite.api.coords.WorldPoint;
+import net.runelite.api.events.GameStateChanged;
+import net.runelite.api.events.GameTick;
+import net.runelite.api.events.MenuOptionClicked;
+import net.runelite.api.events.StatChanged;
+import net.runelite.client.config.ConfigManager;
+import net.runelite.client.eventbus.Subscribe;
+import net.runelite.client.plugins.Plugin;
+import net.runelite.client.plugins.PluginDescriptor;
+import net.runelite.client.ui.overlay.OverlayManager;
+
+/**
+ * AFK helper for dense runestone mining (Arceuus dense essence mine). Blacks out the
+ * screen while you're mining and wakes it the instant the rock actually depletes.
+ *
+ * Depletion is a per-action chance (not a timer), so "time remaining" is an estimated
+ * average that keeps repeating if a rock outlasts it -- it never claims a depletion it
+ * hasn't actually confirmed. The real object-id flip is what always wins and wakes
+ * the screen.
+ */
+@PluginDescriptor(
+	name = "AFK Zeah RC Helper",
+	description = "Blacks out the screen while mining dense runestone, wakes it when the rock actually depletes",
+	tags = {"afk", "mining", "runecrafting", "zeah", "kourend", "arceuus", "overlay", "timer"}
+)
+public class AfkZeahRcHelperPlugin extends Plugin
+{
+	/** Active object id -> the depleted id it turns into. Each tier has a few cosmetic variant ids that share one depleted id. */
+	static final Map<Integer, Integer> MINE_TO_DEPLETED = new HashMap<>();
+	static
+	{
+		MINE_TO_DEPLETED.put(8975, 8976);
+		MINE_TO_DEPLETED.put(8981, 8976);
+		MINE_TO_DEPLETED.put(10796, 8976);
+		MINE_TO_DEPLETED.put(8977, 8978);
+		MINE_TO_DEPLETED.put(10797, 8978);
+		MINE_TO_DEPLETED.put(10798, 8978);
+		MINE_TO_DEPLETED.put(8979, 8980);
+		MINE_TO_DEPLETED.put(10799, 8980);
+		MINE_TO_DEPLETED.put(10800, 8980);
+	}
+
+	private static final String CHIP_OPTION = "Chip";
+	private static final double TICK_SECONDS = 0.6;
+	private static final double ACTION_TICKS = 9; // ~5.4s gather time per action
+
+	// Two known survival-chance points (level -> depletion-survival chance); linear interpolation
+	// between them is an estimate, not an exact formula.
+	private static final int LEVEL_LOW = 38;
+	private static final int LEVEL_HIGH = 99;
+	private static final double SURVIVAL_LOW = 0.8554;
+	private static final double SURVIVAL_HIGH = 0.9023;
+
+	enum State
+	{
+		IDLE,
+		MINING,
+		AWAKE
+	}
+
+	@Inject
+	private Client client;
+
+	@Inject
+	private AfkZeahRcHelperConfig config;
+
+	@Inject
+	private OverlayManager overlayManager;
+
+	@Inject
+	private AfkZeahRcHelperOverlay overlay;
+
+	private static final int ARRIVE_RADIUS = 2;
+	private static final int DEPART_RADIUS = 8;
+	private static final int MAX_TRAVEL_TICKS = 50; // ~30s grace to walk to a clicked-but-distant rock
+
+	private State state = State.IDLE;
+	private WorldPoint trackedLocation;
+	private Integer trackedMineId;
+	private int estimateTicksTotal;
+	private int ticksElapsed;
+	private int ticksSinceNotMining;
+	private int activationTicksElapsed;
+	private boolean hasArrived;
+	private int tickCyclePosition;
+	private int lastMiningXp = -1;
+
+	@Provides
+	AfkZeahRcHelperConfig provideConfig(ConfigManager configManager)
+	{
+		return configManager.getConfig(AfkZeahRcHelperConfig.class);
+	}
+
+	@Override
+	protected void startUp()
+	{
+		overlayManager.add(overlay);
+		reset();
+	}
+
+	@Override
+	protected void shutDown()
+	{
+		overlayManager.remove(overlay);
+		reset();
+	}
+
+	@Subscribe
+	public void onGameStateChanged(GameStateChanged event)
+	{
+		if (event.getGameState() != GameState.LOGGED_IN)
+		{
+			reset();
+		}
+	}
+
+	@Subscribe
+	public void onMenuOptionClicked(MenuOptionClicked event)
+	{
+		if (!config.enabled())
+		{
+			return;
+		}
+		if (!CHIP_OPTION.equalsIgnoreCase(event.getMenuOption()))
+		{
+			return;
+		}
+		Integer mineId = event.getId();
+		if (!MINE_TO_DEPLETED.containsKey(mineId))
+		{
+			return;
+		}
+		int worldX = client.getTopLevelWorldView().getBaseX() + event.getParam0();
+		int worldY = client.getTopLevelWorldView().getBaseY() + event.getParam1();
+		int plane = client.getTopLevelWorldView().getPlane();
+
+		trackedLocation = new WorldPoint(worldX, worldY, plane);
+		trackedMineId = mineId;
+		estimateTicksTotal = estimateTicks();
+		ticksElapsed = 0;
+		activationTicksElapsed = 0;
+		ticksSinceNotMining = 0;
+		hasArrived = false;
+		tickCyclePosition = 0;
+		lastMiningXp = client.getSkillExperience(Skill.MINING);
+		state = State.MINING;
+	}
+
+	@Subscribe
+	public void onStatChanged(StatChanged event)
+	{
+		if (state != State.MINING || event.getSkill() != Skill.MINING)
+		{
+			return;
+		}
+		int xp = event.getXp();
+		if (lastMiningXp >= 0 && xp > lastMiningXp)
+		{
+			// A real gather just landed; resync the pie to it instead of drifting on the average.
+			tickCyclePosition = 0;
+		}
+		lastMiningXp = xp;
+	}
+
+	@Subscribe
+	public void onGameTick(GameTick tick)
+	{
+		if (!config.enabled() || state == State.IDLE)
+		{
+			return;
+		}
+
+		if (state == State.MINING)
+		{
+			if (abandoned())
+			{
+				reset();
+				return;
+			}
+			if (isTrackedTileDepleted())
+			{
+				wake();
+				return;
+			}
+			activationTicksElapsed++;
+			ticksElapsed++;
+			tickCyclePosition++;
+			if (ticksElapsed >= estimateTicksTotal)
+			{
+				// Memoryless: the real average time-to-deplete doesn't shrink to zero, so the
+				// estimate restarts rather than claiming a depletion we haven't confirmed.
+				ticksElapsed = 0;
+				estimateTicksTotal = estimateTicks();
+			}
+			return;
+		}
+
+		if (state == State.AWAKE)
+		{
+			ticksSinceNotMining++;
+			if (ticksSinceNotMining * TICK_SECONDS >= config.hideDelay())
+			{
+				reset();
+			}
+		}
+	}
+
+	/**
+	 * The rock never actually despawns/respawns as a different object -- it's a per-player
+	 * varbit-driven impostor swap on the same tile object, like a multi-state door. So state has
+	 * to be read fresh from the scene each tick and resolved through getImpostor(), not waited for
+	 * as a spawn event.
+	 */
+	private boolean isTrackedTileDepleted()
+	{
+		if (trackedLocation == null || trackedMineId == null)
+		{
+			return false;
+		}
+		Integer depletedId = MINE_TO_DEPLETED.get(trackedMineId);
+		if (depletedId == null)
+		{
+			return false;
+		}
+		WorldView wv = client.getTopLevelWorldView();
+		if (wv == null || wv.getScene() == null)
+		{
+			return false;
+		}
+		Tile[][][] tiles = wv.getScene().getTiles();
+		int plane = trackedLocation.getPlane();
+		int sceneX = trackedLocation.getX() - wv.getBaseX();
+		int sceneY = trackedLocation.getY() - wv.getBaseY();
+		if (plane < 0 || plane >= tiles.length || sceneX < 0 || sceneX >= tiles[plane].length
+			|| sceneY < 0 || sceneY >= tiles[plane][sceneX].length)
+		{
+			return false;
+		}
+		Tile tile = tiles[plane][sceneX][sceneY];
+		if (tile == null || tile.getGameObjects() == null)
+		{
+			return false;
+		}
+		for (GameObject obj : tile.getGameObjects())
+		{
+			if (obj == null)
+			{
+				continue;
+			}
+			if (resolvedId(obj.getId()) == depletedId)
+			{
+				return true;
+			}
+		}
+		return false;
+	}
+
+	/** The object's currently active composition id, resolving a varbit/varp-driven impostor swap if it has one. */
+	private int resolvedId(int rawId)
+	{
+		ObjectComposition comp = client.getObjectDefinition(rawId);
+		if (comp == null)
+		{
+			return rawId;
+		}
+		if (comp.getImpostorIds() != null)
+		{
+			ObjectComposition impostor = comp.getImpostor();
+			if (impostor != null)
+			{
+				return impostor.getId();
+			}
+		}
+		return comp.getId();
+	}
+
+	/**
+	 * Clicking "Chip" auto-walks the player to the rock first, so they can be several tiles away
+	 * for a few ticks right after the click. Distance alone can't mean "abandoned" until the
+	 * player has actually arrived at least once; before that, only an implausibly long delay
+	 * counts as giving up.
+	 */
+	private boolean abandoned()
+	{
+		if (client.getLocalPlayer() == null || trackedLocation == null)
+		{
+			return true;
+		}
+		int distance = client.getLocalPlayer().getWorldLocation().distanceTo(trackedLocation);
+		if (distance <= ARRIVE_RADIUS)
+		{
+			hasArrived = true;
+		}
+		if (hasArrived)
+		{
+			return distance > DEPART_RADIUS;
+		}
+		return activationTicksElapsed > MAX_TRAVEL_TICKS;
+	}
+
+	private void wake()
+	{
+		state = State.AWAKE;
+		ticksSinceNotMining = 0;
+	}
+
+	private void reset()
+	{
+		state = State.IDLE;
+		trackedLocation = null;
+		trackedMineId = null;
+		estimateTicksTotal = 0;
+		ticksElapsed = 0;
+		activationTicksElapsed = 0;
+		ticksSinceNotMining = 0;
+		hasArrived = false;
+		tickCyclePosition = 0;
+		lastMiningXp = -1;
+	}
+
+	/** Expected ticks to deplete at the local player's current real Mining level. See class comment. */
+	private int estimateTicks()
+	{
+		int level = client.getRealSkillLevel(Skill.MINING);
+		int clamped = Math.max(LEVEL_LOW, Math.min(LEVEL_HIGH, level));
+		double frac = (double) (clamped - LEVEL_LOW) / (LEVEL_HIGH - LEVEL_LOW);
+		double survival = SURVIVAL_LOW + frac * (SURVIVAL_HIGH - SURVIVAL_LOW);
+		double depleteChance = Math.max(0.0001, 1.0 - survival);
+		double expectedActions = 1.0 / depleteChance;
+		return (int) Math.round(expectedActions * ACTION_TICKS);
+	}
+
+	boolean overlayActive()
+	{
+		return config.enabled() && state == State.MINING && activationTicksElapsed * TICK_SECONDS >= config.activationDelay();
+	}
+
+	int ticksRemaining()
+	{
+		return Math.max(0, estimateTicksTotal - ticksElapsed);
+	}
+
+	/** 0.0-1.0 fill fraction of the current gather cycle, for the tick-cycle pie. */
+	double tickCycleFraction()
+	{
+		return Math.min(1.0, tickCyclePosition / ACTION_TICKS);
+	}
+
+	static double tickSeconds()
+	{
+		return TICK_SECONDS;
+	}
+}
