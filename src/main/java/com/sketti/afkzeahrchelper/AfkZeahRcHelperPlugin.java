@@ -1,17 +1,22 @@
 package com.sketti.afkzeahrchelper;
 
 import com.google.inject.Provides;
+import java.lang.reflect.Field;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Map;
+import java.util.Set;
 import javax.inject.Inject;
 import net.runelite.api.Client;
 import net.runelite.api.GameObject;
 import net.runelite.api.GameState;
 import net.runelite.api.ObjectComposition;
+import net.runelite.api.Player;
 import net.runelite.api.Skill;
 import net.runelite.api.Tile;
 import net.runelite.api.WorldView;
 import net.runelite.api.coords.WorldPoint;
+import net.runelite.api.gameval.AnimationID;
 import net.runelite.api.events.GameStateChanged;
 import net.runelite.api.events.GameTick;
 import net.runelite.api.events.MenuOptionClicked;
@@ -53,9 +58,38 @@ public class AfkZeahRcHelperPlugin extends Plugin
 		MINE_TO_DEPLETED.put(10800, 8980);
 	}
 
+	/**
+	 * Every "HUMAN_MINING_*PICKAXE*" animation id the client actually defines, pulled by reflection
+	 * from the real AnimationID.gameval constants instead of hand-copied -- covers every pickaxe
+	 * tier/cosmetic variant without guessing which ones exist.
+	 */
+	private static final Set<Integer> MINING_ANIMATION_IDS = buildMiningAnimationIds();
+
+	private static Set<Integer> buildMiningAnimationIds()
+	{
+		Set<Integer> ids = new HashSet<>();
+		for (Field field : AnimationID.class.getFields())
+		{
+			String name = field.getName();
+			if (name.startsWith("HUMAN_MINING_") && name.contains("PICKAXE"))
+			{
+				try
+				{
+					ids.add(field.getInt(null));
+				}
+				catch (IllegalAccessException ignored)
+				{
+					// Unreachable -- these are all public static final int fields.
+				}
+			}
+		}
+		return ids;
+	}
+
 	private static final String CHIP_OPTION = "Chip";
 	private static final double TICK_SECONDS = 0.6;
 	private static final double ACTION_TICKS = 9; // ~5.4s gather time per action
+	private static final int ANIMATION_GRACE_TICKS = 3; // bridges the brief idle gap between successive swings
 
 	// Two known survival-chance points (level -> depletion-survival chance); linear interpolation
 	// between them is an estimate, not an exact formula.
@@ -97,6 +131,7 @@ public class AfkZeahRcHelperPlugin extends Plugin
 	private boolean hasArrived;
 	private int tickCyclePosition;
 	private int lastMiningXp = -1;
+	private int ticksSinceMiningAnimation = ANIMATION_GRACE_TICKS + 1;
 
 	@Provides
 	AfkZeahRcHelperConfig provideConfig(ConfigManager configManager)
@@ -134,15 +169,17 @@ public class AfkZeahRcHelperPlugin extends Plugin
 		{
 			return;
 		}
-		if (!CHIP_OPTION.equalsIgnoreCase(event.getMenuOption()))
+		boolean isChipOnMineableRock = CHIP_OPTION.equalsIgnoreCase(event.getMenuOption())
+			&& MINE_TO_DEPLETED.containsKey(event.getId());
+		if (!isChipOnMineableRock)
 		{
+			if (state == State.MINING && isWorldInteraction(event))
+			{
+				reset();
+			}
 			return;
 		}
-		Integer mineId = event.getId();
-		if (!MINE_TO_DEPLETED.containsKey(mineId))
-		{
-			return;
-		}
+		int mineId = event.getId();
 		int worldX = client.getTopLevelWorldView().getBaseX() + event.getParam0();
 		int worldY = client.getTopLevelWorldView().getBaseY() + event.getParam1();
 		int plane = client.getTopLevelWorldView().getPlane();
@@ -156,7 +193,27 @@ public class AfkZeahRcHelperPlugin extends Plugin
 		hasArrived = false;
 		tickCyclePosition = 0;
 		lastMiningXp = client.getSkillExperience(Skill.MINING);
+		ticksSinceMiningAnimation = ANIMATION_GRACE_TICKS + 1;
 		state = State.MINING;
+	}
+
+	/** Is the player's current animation a real pickaxe-mining swing, not just standing/walking? */
+	private boolean isPlayingMiningAnimation()
+	{
+		Player localPlayer = client.getLocalPlayer();
+		return localPlayer != null && MINING_ANIMATION_IDS.contains(localPlayer.getAnimation());
+	}
+
+	/**
+	 * A click elsewhere while actively tracking a rock (a different object, an NPC, the ground,
+	 * walking manually) means the player left to do something else -- undim right away rather than
+	 * waiting for the distance/travel-timeout fallback in abandoned() to catch up.
+	 */
+	private static boolean isWorldInteraction(MenuOptionClicked event)
+	{
+		String name = event.getMenuAction().name();
+		return name.equals("WALK") || name.startsWith("GAME_OBJECT_") || name.startsWith("NPC_")
+			|| name.startsWith("PLAYER_") || name.startsWith("GROUND_ITEM_");
 	}
 
 	@Subscribe
@@ -185,10 +242,32 @@ public class AfkZeahRcHelperPlugin extends Plugin
 
 		if (state == State.MINING)
 		{
+			boolean wasArrived = hasArrived;
 			if (abandoned())
 			{
 				reset();
 				return;
+			}
+			if (!wasArrived && hasArrived)
+			{
+				// Start the activation-delay countdown from actual arrival, not from the click --
+				// walking over must not eat into the grace period before the screen blacks out.
+				activationTicksElapsed = 0;
+			}
+			if (isPlayingMiningAnimation())
+			{
+				ticksSinceMiningAnimation = 0;
+			}
+			else
+			{
+				ticksSinceMiningAnimation++;
+				if (ticksSinceMiningAnimation * TICK_SECONDS >= config.hideDelay())
+				{
+					// Stopped mining for good (not just the normal gap between swings) -- forget the
+					// rock entirely rather than staying dim-but-invisible in the background.
+					reset();
+					return;
+				}
 			}
 			if (isTrackedTileDepleted())
 			{
@@ -329,6 +408,7 @@ public class AfkZeahRcHelperPlugin extends Plugin
 		hasArrived = false;
 		tickCyclePosition = 0;
 		lastMiningXp = -1;
+		ticksSinceMiningAnimation = ANIMATION_GRACE_TICKS + 1;
 	}
 
 	/** Expected ticks to deplete at the local player's current real Mining level. See class comment. */
@@ -345,7 +425,13 @@ public class AfkZeahRcHelperPlugin extends Plugin
 
 	boolean overlayActive()
 	{
-		return config.enabled() && state == State.MINING && activationTicksElapsed * TICK_SECONDS >= config.activationDelay();
+		// Synced to the real mining animation (with a short grace window to bridge the normal idle
+		// gap between swings), not to the click or to elapsed time -- clicking a distant rock must
+		// not black out the screen while still walking over, and stepping away stops the animation
+		// immediately, which undims right away.
+		return config.enabled() && state == State.MINING
+			&& ticksSinceMiningAnimation <= ANIMATION_GRACE_TICKS
+			&& activationTicksElapsed * TICK_SECONDS >= config.activationDelay();
 	}
 
 	int ticksRemaining()
