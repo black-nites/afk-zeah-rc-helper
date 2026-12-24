@@ -31,9 +31,9 @@ import net.runelite.client.ui.overlay.OverlayManager;
  * AFK helper for dense runestone mining (Arceuus dense essence mine). Blacks out the
  * screen while you're mining and wakes it the instant the rock actually depletes.
  *
- * Depletion is a per-action chance (not a timer), so "time remaining" is an estimated
- * average that keeps repeating if a rock outlasts it -- it never claims a depletion it
- * hasn't actually confirmed. The real object-id flip is what always wins and wakes
+ * Depletion is a per-action chance (not a timer), so "time remaining" is a typical-case
+ * (median) estimate that keeps repeating if a rock outlasts it -- it never claims a depletion
+ * it hasn't actually confirmed. The real object-id flip is what always wins and wakes
  * the screen.
  */
 @PluginDescriptor(
@@ -411,16 +411,25 @@ public class AfkZeahRcHelperPlugin extends Plugin
 		ticksSinceMiningAnimation = ANIMATION_GRACE_TICKS + 1;
 	}
 
-	/** Expected ticks to deplete at the local player's current real Mining level. See class comment. */
+	/**
+	 * Typical (median) ticks to deplete at the local player's current real Mining level. See class
+	 * comment for the per-action survival chance.
+	 *
+	 * This is a memoryless geometric distribution, which is heavily right-skewed: the mean (expected
+	 * value) is pulled well above what you'll actually see most of the time, because a long tail of
+	 * rare, very-long-lived rocks drags it up. The median -- the point half of all rocks deplete
+	 * before -- is what "how long will this typically last" actually means, so that's what's shown
+	 * here instead of the mean.
+	 */
 	private int estimateTicks()
 	{
 		int level = client.getRealSkillLevel(Skill.MINING);
 		int clamped = Math.max(LEVEL_LOW, Math.min(LEVEL_HIGH, level));
 		double frac = (double) (clamped - LEVEL_LOW) / (LEVEL_HIGH - LEVEL_LOW);
 		double survival = SURVIVAL_LOW + frac * (SURVIVAL_HIGH - SURVIVAL_LOW);
-		double depleteChance = Math.max(0.0001, 1.0 - survival);
-		double expectedActions = 1.0 / depleteChance;
-		return (int) Math.round(expectedActions * ACTION_TICKS);
+		double clampedSurvival = Math.min(0.9999, Math.max(0.0001, survival));
+		int medianActions = (int) Math.max(1, Math.ceil(Math.log(0.5) / Math.log(clampedSurvival)));
+		return (int) Math.round(medianActions * ACTION_TICKS);
 	}
 
 	boolean overlayActive()
