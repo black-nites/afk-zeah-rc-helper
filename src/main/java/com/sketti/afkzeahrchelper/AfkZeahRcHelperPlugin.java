@@ -261,13 +261,6 @@ public class AfkZeahRcHelperPlugin extends Plugin
 			else
 			{
 				ticksSinceMiningAnimation++;
-				if (ticksSinceMiningAnimation * TICK_SECONDS >= config.hideDelay())
-				{
-					// Stopped mining for good (not just the normal gap between swings) -- forget the
-					// rock entirely rather than staying dim-but-invisible in the background.
-					reset();
-					return;
-				}
 			}
 			if (isTrackedTileDepleted())
 			{
