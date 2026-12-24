@@ -61,7 +61,11 @@ public class AfkZeahRcHelperPlugin extends Plugin
 	/**
 	 * Every "HUMAN_MINING_*PICKAXE*" animation id the client actually defines, pulled by reflection
 	 * from the real AnimationID.gameval constants instead of hand-copied -- covers every pickaxe
-	 * tier/cosmetic variant without guessing which ones exist.
+	 * tier/cosmetic variant without guessing which ones exist. Dense essence also requires a chisel
+	 * step between mining actions (mine -> chisel -> mine), which is a completely different
+	 * animation that the generic pickaxe-swing reflection sweep above can't find -- those three ids
+	 * (ARCEUUS_CHISEL_ESSENCE/ESSENCEBLOCK/ESSENCE_PRIORITY) are added explicitly so the overlay
+	 * doesn't flicker off during every chisel step.
 	 */
 	private static final Set<Integer> MINING_ANIMATION_IDS = buildMiningAnimationIds();
 
@@ -83,6 +87,9 @@ public class AfkZeahRcHelperPlugin extends Plugin
 				}
 			}
 		}
+		ids.add(AnimationID.ARCEUUS_CHISEL_ESSENCE);
+		ids.add(AnimationID.ARCEUUS_CHISEL_ESSENCEBLOCK);
+		ids.add(AnimationID.ARCEUUS_CHISEL_ESSENCE_PRIORITY);
 		return ids;
 	}
 
@@ -197,7 +204,7 @@ public class AfkZeahRcHelperPlugin extends Plugin
 		state = State.MINING;
 	}
 
-	/** Is the player's current animation a real pickaxe-mining swing, not just standing/walking? */
+	/** Is the player actively gathering -- a pickaxe swing or a chisel step -- not just standing/walking? */
 	private boolean isPlayingMiningAnimation()
 	{
 		Player localPlayer = client.getLocalPlayer();
