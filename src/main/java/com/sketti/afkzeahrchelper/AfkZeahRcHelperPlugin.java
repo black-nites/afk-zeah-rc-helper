@@ -434,12 +434,16 @@ public class AfkZeahRcHelperPlugin extends Plugin
 
 	boolean overlayActive()
 	{
-		// Synced to the real mining animation (with a short grace window to bridge the normal idle
-		// gap between swings), not to the click or to elapsed time -- clicking a distant rock must
-		// not black out the screen while still walking over, and stepping away stops the animation
-		// immediately, which undims right away.
+		// Synced to the real mining animation, not to the click or to elapsed time -- clicking a
+		// distant rock must not black out the screen while still walking over. The grace window
+		// bridges the normal idle gap between swings (always at least ANIMATION_GRACE_TICKS so that
+		// never flickers) but also honors Hide Delay: if the user has configured a longer grace
+		// before hiding the overlay after they actually stop mining, that takes over once it's
+		// larger than the baseline.
+		double hideDelayTicks = config.hideDelay() / TICK_SECONDS;
+		double graceTicks = Math.max(ANIMATION_GRACE_TICKS, hideDelayTicks);
 		return config.enabled() && state == State.MINING
-			&& ticksSinceMiningAnimation <= ANIMATION_GRACE_TICKS
+			&& ticksSinceMiningAnimation <= graceTicks
 			&& activationTicksElapsed * TICK_SECONDS >= config.activationDelay();
 	}
 
