@@ -58,8 +58,8 @@ public class AfkZeahRcHelperPlugin extends Plugin
 
 	/**
 	 * Every "HUMAN_MINING_*PICKAXE*" animation id AnimationID.gameval defines (pickaxe tier,
-	 * cosmetic variant, wall-mining pose, etc.), listed explicitly -- plugin-hub plugins may not
-	 * use reflection, so this has to be a plain list instead of discovered at runtime. Dense
+	 * cosmetic variant, wall-mining pose, etc.), listed explicitly as a plain list rather than
+	 * discovered at runtime, since plugin-hub plugins must not inspect classes dynamically. Dense
 	 * essence also requires a chisel step between mining actions (mine -> chisel -> mine), a
 	 * completely different animation, so those three ids (ARCEUUS_CHISEL_ESSENCE/ESSENCEBLOCK/
 	 * ESSENCE_PRIORITY) are included too so the overlay doesn't flicker off during every chisel step.
